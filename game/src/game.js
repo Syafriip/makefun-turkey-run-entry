@@ -9,7 +9,10 @@
 // 1,200 metres and you are free.
 //
 // Controls: SPACE / ↑ / W / click / tap to jump (release early for a
-// short hop), ↓ / S to duck and fast-fall, P to pause, M to mute.
+// short hop), ↓ / S or a held right mouse button to duck and fast-fall,
+// P to pause, M to mute. At 560-800 m the run crosses a cornfield the
+// farmer sweeps with a lantern: duck low in the corn while the light
+// passes, or the SPOTTED meter fills and he lunges.
 // Screenshots: ?shot=title|play|caught|escaped&seed=N renders that scene
 // from a fixed seed, the way the kit's own starter does.
 
@@ -17,6 +20,24 @@ const W = 1280;
 const H = 720;
 const GROUND = 604;
 const ESCAPE_AT = 1200; // metres to the forest
+const CORN_START = 560; // the cornfield stealth section, in metres
+const CORN_END = 800;
+
+/** The best score survives reloads where the browser lets it. */
+function loadBest() {
+  try {
+    return Number(localStorage.getItem('gobble-run-best')) || 0;
+  } catch {
+    return 0;
+  }
+}
+function saveBest(v) {
+  try {
+    localStorage.setItem('gobble-run-best', String(v));
+  } catch {
+    // Private modes and sandboxed frames may refuse; the run still counts.
+  }
+}
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const status = document.getElementById('status');
@@ -97,7 +118,14 @@ const S = {
   invuln: 0,
   slow: 0,
   paused: false,
-  best: 0,
+  best: loadBest(),
+  // cornfield stealth state
+  spot: 0, // the SPOTTED meter, 0..1
+  lightPhase: 0, // the farmer's searchlight sweep
+  lightX: 0, // where the light pool sits on the ground (screen px)
+  cornBanner: 0, // seconds left on the cornfield warning banner
+  inCorn: false,
+  mouseDuck: false,
   // turkey physics
   ty: 0, // height above ground (px)
   vy: 0,
@@ -134,6 +162,10 @@ function resetRun() {
   S.shake = 0;
   S.flash = 0;
   S.paused = false;
+  S.spot = 0;
+  S.cornBanner = 0;
+  S.inCorn = false;
+  S.mouseDuck = false;
 }
 
 function startRun() {
@@ -152,6 +184,7 @@ function endRun(escaped) {
     corn: S.corn,
   };
   S.best = Math.max(S.best, Math.floor(S.score));
+  saveBest(S.best);
   if (escaped) Sound.escaped();
   else Sound.caught();
   setStatus(escaped
@@ -203,10 +236,26 @@ addEventListener('keyup', (e) => {
 });
 canvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
+  // The mouse plays the whole game: left button jumps, right button ducks.
+  if (e.button === 2) {
+    Sound.ensure();
+    S.mouseDuck = true;
+    return;
+  }
   pressJump();
 });
-canvas.addEventListener('pointerup', releaseJump);
-canvas.addEventListener('pointercancel', releaseJump);
+canvas.addEventListener('pointerup', (e) => {
+  if (e.button === 2) {
+    S.mouseDuck = false;
+    return;
+  }
+  releaseJump();
+});
+canvas.addEventListener('pointercancel', () => {
+  S.mouseDuck = false;
+  releaseJump();
+});
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 /* ------------------------------------------------------------------ */
 /* World building                                                      */
@@ -249,7 +298,7 @@ function spawnAhead() {
       });
     }
   }
-  const base = 560 - Math.min(210, S.dist * 0.16);
+  const base = (560 - Math.min(210, S.dist * 0.16)) * (S.inCorn ? 1.3 : 1);
   S.nextSpawn = Math.max(330, base + rand() * 260 - S.speed * 0.12);
 }
 
@@ -313,6 +362,20 @@ function hitObstacle(ob) {
   if (S.hearts <= 0 || S.gap <= 46) endRun(false);
 }
 
+function spottedByFarmer() {
+  // The lantern found you: the farmer lunges. It costs a heart, like a stumble.
+  if (S.scene !== 'play') return;
+  S.spot = 0.3;
+  S.hearts -= 1;
+  S.gap = Math.max(40, S.gap - 150);
+  S.invuln = 1.3;
+  S.shake = 0.35;
+  S.flash = 0.25;
+  Sound.hit();
+  feathers(S.turkeyX() + 10, GROUND - S.ty - 44);
+  if (S.hearts <= 0 || S.gap <= 46) endRun(false);
+}
+
 function update(dt) {
   S.time += dt;
   for (const c of S.clouds) {
@@ -327,7 +390,15 @@ function update(dt) {
   // Speed ramps with distance; a stumble-slow briefly cuts it.
   const target = Math.min(660, 330 + S.dist * 0.14);
   S.speed += (target - S.speed) * Math.min(1, dt * 0.7);
-  const speedNow = S.slow > 0 ? S.speed * 0.45 : S.speed;
+  // The cornfield stealth stretch: ducking there means sneaking, slowly.
+  const wasInCorn = S.inCorn;
+  S.inCorn = S.dist >= CORN_START && S.dist < CORN_END;
+  if (S.inCorn && !wasInCorn) S.cornBanner = 3.4;
+  if (S.cornBanner > 0) S.cornBanner -= dt;
+  S.lightPhase += dt * 1.9;
+  S.lightX = S.turkeyX() - S.gap + 200 + Math.sin(S.lightPhase) * 155;
+  let speedNow = S.slow > 0 ? S.speed * 0.45 : S.speed;
+  if (S.inCorn && S.ducking) speedNow *= 0.55;
   if (S.slow > 0) S.slow -= dt;
   if (S.invuln > 0) S.invuln -= dt;
   if (S.shake > 0) S.shake -= dt;
@@ -342,9 +413,10 @@ function update(dt) {
   S.gap = Math.min(320, S.gap + (S.slow > 0 ? -68 : 13) * dt);
 
   // Turkey vertical physics; ducking fast-falls and stays low.
-  S.ducking = (keys.has('ArrowDown') || keys.has('KeyS')) && S.ty === 0;
+  const duckHeld = keys.has('ArrowDown') || keys.has('KeyS') || S.mouseDuck;
+  S.ducking = duckHeld && S.ty === 0;
   if (S.ty > 0 || S.vy !== 0) {
-    const grav = (keys.has('ArrowDown') || keys.has('KeyS')) ? 4600 : 2500;
+    const grav = duckHeld ? 4600 : 2500;
     S.vy += grav * dt;
     S.ty -= S.vy * dt; // vy is negative going up; ty is height above ground
     if (S.ty <= 0) {
@@ -352,6 +424,20 @@ function update(dt) {
       S.vy = 0;
       puff(S.turkeyX(), GROUND, 4, '#cbb59a');
     }
+  }
+
+  // In the cornfield, the lantern decides: standing tall while it sweeps
+  // over you fills the SPOTTED meter; ducking hidden drains it.
+  if (S.inCorn && S.scene === 'play') {
+    const lit = Math.abs(S.turkeyX() - S.lightX) < 108;
+    let rate;
+    if (lit && !S.ducking) rate = S.ty > 0 ? 0.85 : 0.6;
+    else if (lit) rate = -0.55;
+    else rate = -0.4;
+    S.spot = Math.min(1, Math.max(0, S.spot + rate * dt));
+    if (S.spot >= 1) spottedByFarmer();
+  } else if (S.spot > 0) {
+    S.spot = Math.max(0, S.spot - 0.6 * dt);
   }
 
   // Spawning and scrolling.
@@ -530,13 +616,52 @@ function drawBackground(scroll) {
   ellipse(barnX + 165, GROUND - 176, 17, 12);
   ctx.fill();
 
+  // A windmill turning slowly, and birds crossing the sky.
+  const millX = 300 - ((scroll * 0.12) % 2300);
+  if (millX > -120 && millX < W + 120) {
+    ctx.strokeStyle = '#7a5a40';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(millX - 16, GROUND - 52);
+    ctx.lineTo(millX, GROUND - 208);
+    ctx.lineTo(millX + 16, GROUND - 52);
+    ctx.stroke();
+    ctx.save();
+    ctx.translate(millX, GROUND - 208);
+    ctx.rotate(scroll * 0.004);
+    ctx.strokeStyle = '#8a6844';
+    ctx.lineWidth = 5;
+    for (let b = 0; b < 4; b++) {
+      ctx.rotate(Math.PI / 2);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -44);
+      ctx.stroke();
+      ctx.fillStyle = '#e8dcc8';
+      ctx.fillRect(-7, -44, 14, 26);
+    }
+    ctx.restore();
+  }
+  ctx.strokeStyle = 'rgba(70,60,50,0.65)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 3; i++) {
+    const bx = ((i * 470 - S.time * 14) % (W + 120) + W + 120) % (W + 120) - 60;
+    const by = 66 + i * 34 + Math.sin(S.time * 2 + i) * 5;
+    const flap = Math.sin(S.time * 7 + i * 2) * 4;
+    ctx.beginPath();
+    ctx.moveTo(bx - 9, by + flap);
+    ctx.quadraticCurveTo(bx - 3, by - 3, bx, by);
+    ctx.quadraticCurveTo(bx + 3, by - 3, bx + 9, by + flap);
+    ctx.stroke();
+  }
+
   // Tree line (mid parallax): autumn blobs on trunks.
   const mid = (scroll * 0.35) % 300;
   for (let i = -1; i < 6; i++) {
     const tx = i * 300 - mid + 60;
     ctx.fillStyle = '#7a5230';
     ctx.fillRect(tx - 5, GROUND - 108, 10, 62);
-    const tones = ['#d97b2f', '#c85f26', '#e39a3b', '#b84e24'];
+    const tones = ['#cf8438', '#bf6c2e', '#d89444', '#b25a28'];
     ctx.fillStyle = tones[((i % 4) + 4) % 4];
     ellipse(tx, GROUND - 138, 44, 38);
     ctx.fill();
@@ -661,6 +786,10 @@ function drawTurkey(x, groundY, opts = {}) {
     ctx.fillStyle = grad;
     ellipse(0, -22, 9.5, 23);
     ctx.fill();
+    ctx.strokeStyle = 'rgba(70,42,16,0.4)';
+    ctx.lineWidth = 1.4;
+    ellipse(0, -22, 9.5, 23);
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -671,6 +800,10 @@ function drawTurkey(x, groundY, opts = {}) {
   ctx.fillStyle = bodyGrad;
   ellipse(0, bodyY, 40, 30);
   ctx.fill();
+  ctx.strokeStyle = 'rgba(70,42,16,0.55)';
+  ctx.lineWidth = 2.2;
+  ellipse(0, bodyY, 40, 30);
+  ctx.stroke();
   ctx.fillStyle = 'rgba(255,240,210,0.25)';
   ellipse(-6, bodyY - 8, 26, 17);
   ctx.fill();
@@ -1048,6 +1181,118 @@ function drawParticles() {
 }
 
 /* ------------------------------------------------------------------ */
+/* The cornfield: stalks, the entry sign, and the farmer's lantern     */
+/* ------------------------------------------------------------------ */
+function hash01(n) {
+  const v = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return v - Math.floor(v);
+}
+
+/** The cornfield's screen span at the current distance, or null when far away. */
+function cornSpan() {
+  const start = S.turkeyX() + (CORN_START - S.dist) * 38;
+  const end = S.turkeyX() + (CORN_END - S.dist) * 38;
+  if (end < -60 || start > W + 60) return null;
+  return { start, end };
+}
+
+function drawStalk(x, h, sway, front, idx) {
+  ctx.strokeStyle = front ? '#5d7a24' : '#677f2a';
+  ctx.lineWidth = front ? 5 : 4;
+  ctx.beginPath();
+  ctx.moveTo(x, GROUND + 10);
+  ctx.quadraticCurveTo(x + sway * 0.3, GROUND - h * 0.55, x + sway, GROUND - h);
+  ctx.stroke();
+  ctx.strokeStyle = front ? '#749433' : '#7d9c3f';
+  ctx.lineWidth = 3;
+  const ly = GROUND - h * (0.45 + hash01(idx * 3) * 0.2);
+  ctx.beginPath();
+  ctx.moveTo(x + sway * 0.4, ly);
+  ctx.quadraticCurveTo(x - 12, ly - 8, x - 18, ly + 6);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x + sway * 0.5, ly - h * 0.18);
+  ctx.quadraticCurveTo(x + 14, ly - h * 0.26, x + 20, ly - h * 0.14);
+  ctx.stroke();
+  if (hash01(idx * 7) > 0.55) {
+    ctx.fillStyle = '#e8c85a';
+    ellipse(x + sway * 0.55 + 5, ly - 6, 4.5, 8, 0.4);
+    ctx.fill();
+  }
+}
+
+function drawCornBack(span) {
+  const x0 = Math.max(0, span.start - 30);
+  const x1 = Math.min(W, span.end + 30);
+  const grad = ctx.createLinearGradient(0, GROUND - 260, 0, GROUND);
+  grad.addColorStop(0, 'rgba(84,102,40,0)');
+  grad.addColorStop(1, 'rgba(84,102,40,0.35)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(x0, GROUND - 260, x1 - x0, 260);
+  const from = Math.floor((span.start - 20) / 30) * 30;
+  for (let x = from; x < span.end + 30; x += 30) {
+    if (x < -30 || x > W + 30) continue;
+    const idx = Math.round((x + S.dist * 38) / 30);
+    drawStalk(x, 185 + hash01(idx) * 75, Math.sin(S.time * 1.4 + idx) * 7, false, idx);
+  }
+}
+
+function drawCornFront(span) {
+  const from = Math.floor((span.start - 20) / 47) * 47;
+  for (let x = from; x < span.end + 30; x += 47) {
+    if (x < -30 || x > W + 30) continue;
+    const idx = Math.round((x + S.dist * 38) / 47) + 500;
+    drawStalk(x, 105 + hash01(idx) * 60, Math.sin(S.time * 1.7 + idx * 1.3) * 6, true, idx);
+  }
+}
+
+function drawCornSign(span) {
+  const x = span.start + 6;
+  if (x < -140 || x > W + 40) return;
+  ctx.fillStyle = '#8a6844';
+  ctx.fillRect(x + 38, GROUND - 84, 9, 84);
+  ctx.fillStyle = '#a87f52';
+  rr(x, GROUND - 146, 92, 66, 5);
+  ctx.fill();
+  ctx.strokeStyle = '#7c5a34';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  text('CORN', x + 46, GROUND - 130, 16, '#3d2a12');
+  text('FIELD', x + 46, GROUND - 112, 16, '#3d2a12');
+  text('stay low!', x + 46, GROUND - 92, 12.5, '#7c3f14');
+}
+
+function drawSearchlight(fx) {
+  if (fx <= -160) return;
+  const lx = fx + 36;
+  const ly = GROUND - 116;
+  ctx.fillStyle = 'rgba(255,238,160,0.21)';
+  ctx.beginPath();
+  ctx.moveTo(lx, ly);
+  ctx.lineTo(S.lightX - 100, GROUND + 12);
+  ctx.lineTo(S.lightX + 100, GROUND + 12);
+  ctx.closePath();
+  ctx.fill();
+  // The pool on the ground warms toward red as the meter fills.
+  const warm = Math.round(238 - S.spot * 130);
+  ctx.fillStyle = `rgba(255,${warm},150,0.38)`;
+  ellipse(S.lightX, GROUND + 8, 104, 15);
+  ctx.fill();
+  // The lantern in the farmer's raised hand, with its halo.
+  const halo = ctx.createRadialGradient(lx, ly, 2, lx, ly, 32);
+  halo.addColorStop(0, 'rgba(255,220,110,0.55)');
+  halo.addColorStop(1, 'rgba(255,220,110,0)');
+  ctx.fillStyle = halo;
+  ctx.fillRect(lx - 34, ly - 34, 68, 68);
+  ctx.fillStyle = '#3a3f46';
+  rr(lx - 6, ly - 8, 12, 16, 3);
+  ctx.fill();
+  ctx.fillStyle = '#ffd94d';
+  ellipse(lx, ly, 4, 5);
+  ctx.fill();
+}
+
+/* ------------------------------------------------------------------ */
 /* HUD                                                                 */
 /* ------------------------------------------------------------------ */
 function drawHeart(x, y, full) {
@@ -1094,7 +1339,30 @@ function drawHUD() {
   ctx.fill();
   text('FARMER', 1163, 95, 13, '#5d3a1a');
   if (danger > 0.66 && Math.sin(S.time * 8) > 0) {
-    text('HE\'S RIGHT BEHIND YOU!', 640, 108, 21, '#d23b2e');
+    text('HE\'S RIGHT BEHIND YOU!', 640, 142, 21, '#d23b2e');
+  }
+  // The SPOTTED meter, shown while the cornfield matters.
+  if (S.inCorn || S.spot > 0.02) {
+    ctx.fillStyle = 'rgba(43,26,10,0.72)';
+    rr(470, 88, 340, 22, 10);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ellipse(492, 99, 10, 6);
+    ctx.fill();
+    ctx.fillStyle = '#26221e';
+    ellipse(492, 99, 3.4, 3.4);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.22)';
+    rr(512, 94, 288, 10, 5);
+    ctx.fill();
+    if (S.spot > 0.02) {
+      ctx.fillStyle = S.spot > 0.66 ? '#d23b2e' : S.spot > 0.33 ? '#e8862e' : '#ffd94d';
+      rr(512, 94, 288 * S.spot, 10, 5);
+      ctx.fill();
+    }
+    if (S.spot > 0.66 && Math.sin(S.time * 8) > 0) {
+      text('HE SEES YOU!', 640, 124, 17, '#d23b2e');
+    }
   }
   if (S.paused) {
     ctx.fillStyle = 'rgba(30,18,6,0.55)';
@@ -1114,14 +1382,31 @@ function drawPlay() {
     ctx.translate((S.seedRand() - 0.5) * 14 * S.shake * 3, (S.seedRand() - 0.5) * 10 * S.shake * 3);
   }
   drawBackground(scroll);
+  const span = cornSpan();
+  if (span) {
+    if (S.inCorn) {
+      ctx.fillStyle = 'rgba(46,42,90,0.07)';
+      ctx.fillRect(0, 0, W, H);
+    }
+    drawCornBack(span);
+    drawCornSign(span);
+  }
   for (const p of S.pickups) drawCorn(p);
   for (const ob of S.obstacles) drawObstacle(ob);
   // The farmer, closer and bigger as the gap closes.
   const fx = S.turkeyX() - S.gap;
   if (fx > -140) {
+    ctx.fillStyle = 'rgba(60,40,20,0.16)';
+    ellipse(fx + 4, GROUND + 5, 30, 7);
+    ctx.fill();
     const reach = 1 - Math.min(1, Math.max(0, (S.gap - 44) / 276));
     drawFarmer(fx, GROUND, S.runPhase, reach);
   }
+  // The turkey's ground shadow, shrinking as it jumps.
+  const shScale = 1 - Math.min(0.45, S.ty / 500);
+  ctx.fillStyle = `rgba(60,40,20,${0.17 * shScale})`;
+  ellipse(S.turkeyX() + 4, GROUND + 5, 34 * shScale, 7 * shScale);
+  ctx.fill();
   // The turkey (blinking out while invulnerable).
   const blinkOff = S.invuln > 0 && Math.floor(S.time * 12) % 2 === 0;
   if (!blinkOff) {
@@ -1131,6 +1416,19 @@ function drawPlay() {
       phase: S.runPhase,
       blink: Math.floor(S.time * 0.7) % 4 === 0,
     });
+  }
+  if (span) {
+    drawSearchlight(fx);
+    drawCornFront(span);
+  }
+  // A warning mark while the lantern has you and you are standing tall.
+  if (S.inCorn && !S.ducking && S.ty === 0 && Math.abs(S.turkeyX() - S.lightX) < 108 && S.spot > 0.3) {
+    text('!', S.turkeyX() + 34, GROUND - 118 + Math.sin(S.time * 10) * 3, 34, '#d23b2e');
+  }
+  if (S.cornBanner > 0) {
+    ctx.globalAlpha = Math.min(1, S.cornBanner);
+    outlined('THE CORNFIELD — STAY LOW WHEN THE LIGHT SWEEPS!', 640, 176, 25, '#ffe9a8', '#4a3410', 6);
+    ctx.globalAlpha = 1;
   }
   drawParticles();
   ctx.restore();
@@ -1175,23 +1473,58 @@ function drawTitle() {
   outlined('THE GREAT TURKEY ESCAPE', 640, 196, 34, '#fff3d6', '#7c3f14', 8);
   text('Thanksgiving is coming. The farmer has a net. You have legs. RUN.', 640, 248, 21, '#5d3a1a');
 
-  panel(455, 462, 570, 132);
-  text('SPACE / CLICK — jump (hold for higher)', 740, 494, 19, '#4a3220');
-  text('↓ — duck the cleaver, fast-fall', 740, 524, 19, '#4a3220');
-  text('Grab corn  •  Reach the forest at 1,200 m', 740, 554, 19, '#4a3220');
-  button(590, 618, 300, 56, 'START RUNNING');
-  if (S.best > 0) text(`Best score so far: ${S.best}`, 740, 692, 17, '#7c5a34');
+  panel(455, 456, 570, 150);
+  text('SPACE / CLICK — jump (hold for higher)', 740, 484, 19, '#4a3220');
+  text('↓ / RIGHT-CLICK hold — duck the cleaver', 740, 510, 19, '#4a3220');
+  text('Grab corn  •  Reach the forest at 1,200 m', 740, 536, 19, '#4a3220');
+  text('At 560 m: sneak the cornfield — stay low!', 740, 562, 19, '#4a3220');
+  button(590, 622, 300, 56, 'START RUNNING');
+  if (S.best > 0) text(`Best score so far: ${S.best}`, 740, 696, 17, '#7c5a34');
+}
+
+function drawStar(x, y, r) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = '#ffd94d';
+  ctx.strokeStyle = '#c49a35';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.38;
+    const a = (i / 8) * Math.PI * 2;
+    const px = Math.cos(a) * rad;
+    const py = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawCaught() {
   drawBackground(700);
   // The farmer holds his prize upside down by the legs; it is not thrilled.
-  drawFarmer(520, GROUND, 0, 0);
+  drawFarmer(470, GROUND, 0, 0);
+  // His gripping hand, out to the drumsticks he is holding.
+  ctx.strokeStyle = '#e8a878';
+  ctx.lineWidth = 8;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(524, GROUND - 128);
+  ctx.lineTo(594, GROUND - 164);
+  ctx.stroke();
   ctx.save();
-  ctx.translate(600, GROUND - 158);
+  ctx.translate(600, GROUND - 168);
   ctx.rotate(Math.PI * 0.97);
-  drawTurkey(0, 0, { phase: 0, blink: true, scale: 0.9 });
+  drawTurkey(0, 0, { phase: 0, blink: true, scale: 1.02 });
   ctx.restore();
+  // Dizzy stars circling the prize's head.
+  for (let i = 0; i < 3; i++) {
+    const a = S.time * 2.4 + i * 2.1;
+    drawStar(566 + Math.cos(a) * 27, GROUND - 148 + Math.sin(a) * 9, 6.5);
+  }
   feathersStill();
   panel(700, 210, 470, 300);
   outlined('CAUGHT!', 935, 262, 52, '#d23b2e', '#6d1408', 9);
@@ -1272,6 +1605,33 @@ function setupShot() {
       { x: 872, y: 40, taken: false, bob: 0.9 },
     ];
     void rand;
+    return;
+  }
+  if (SHOT === 'corn') {
+    S.scene = 'play';
+    resetRun();
+    S.dist = 665;
+    S.score = 1080;
+    S.corn = 14;
+    S.hearts = 3;
+    S.best = Math.max(S.best, 1280);
+    S.gap = 235;
+    S.inCorn = true;
+    S.ducking = true;
+    S.spot = 0.55;
+    S.runPhase = 3.1;
+    // The lantern's pool sits just ahead of the turkey, mid-sweep.
+    S.lightPhase = 0.87;
+    S.lightX = S.turkeyX() - S.gap + 200 + Math.sin(S.lightPhase) * 155;
+    S.obstacles = [
+      { kind: 'puddle', x: 620, w: 96, h: 10, passed: false, phase: 0 },
+      { kind: 'fence', x: 930, w: 78, h: 62, passed: false, phase: 0 },
+    ];
+    S.pickups = [
+      { x: 520, y: 36, taken: false, bob: 0.5 },
+      { x: 566, y: 36, taken: false, bob: 1.6 },
+      { x: 1080, y: 40, taken: false, bob: 2.4 },
+    ];
     return;
   }
   if (SHOT === 'caught') {

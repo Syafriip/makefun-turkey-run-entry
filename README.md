@@ -25,15 +25,21 @@ network, everything synthesized in code, including the sound effects:
   (it slows you, and he gains).
 - **Grab corn** for +25 points and a step of breathing room. Score is
   distance plus corn plus a bonus for every obstacle cleared.
+- **The cornfield (560–800 m):** the run's signature stretch. Tall corn
+  closes in and the farmer sweeps a lantern across the field. Duck low
+  and sneak while the light passes — stand tall in the beam and the
+  SPOTTED meter fills; fill it and he lunges. Sneaking is slow, running
+  is exposed: pick your moments.
 - Variable-height jumps (release early for a short hop), fast-fall
-  ducking, a speed ramp, parallax hills, barn and autumn trees, dust
-  and feather particles, and synthesized jump / corn / squawk / win /
-  lose sounds.
+  ducking, a speed ramp, parallax hills, barn, windmill and autumn
+  trees, dust and feather particles, and synthesized jump / corn /
+  squawk / win / lose sounds. The best score is kept between sessions.
 
-**Controls:** SPACE / ↑ / W / click / tap to jump, ↓ / S to duck and
-fast-fall, P pauses, M mutes. Both endings have a restart: **CAUGHT!**
-(the farmer holds his prize upside down) and **YOU ESCAPED!** (a flag
-planted in the forest clearing).
+**Controls:** SPACE / ↑ / W / click / tap to jump, ↓ / S or a held
+right mouse button to duck and fast-fall, P pauses, M mutes — the
+mouse alone can play the whole game. Both endings have a restart:
+**CAUGHT!** (the farmer holds his prize upside down, stars and all)
+and **YOU ESCAPED!** (a flag planted in the forest clearing).
 
 ## Layout
 
@@ -41,11 +47,13 @@ planted in the forest clearing).
   `screenshots/` to `/output` and writes `dossier.json` with the
   vendored library, printing a one-line summary of the entry's shape.
 - `vendor/makefun-game.ts` — the kit's dossier library, unchanged.
-- `game/index.html` + `game/src/game.js` — the whole game: state
-  machine, physics, spawner, canvas art for the turkey, the farmer and
-  every obstacle, HUD, both end screens, and a tiny WebAudio synth.
-- `screenshots/` — the title, a run in play, and both endings, rendered
-  by the game itself via its `?shot=` scenes (see `shots.json`).
+- `game/index.html` + `game/src/game.js` — the whole game (~1,700
+  lines): state machine, physics, spawner, the cornfield stealth
+  system, canvas art for the turkey, the farmer and every obstacle,
+  HUD, both end screens, and a tiny WebAudio synth.
+- `screenshots/` — the title, a run in play, the cornfield sneak, and
+  the caught ending, rendered by the game itself via its `?shot=`
+  scenes (see `shots.json`).
 
 ## Play it locally
 
